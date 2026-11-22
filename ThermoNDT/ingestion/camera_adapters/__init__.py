@@ -1,0 +1,1 @@
+"""Camera manufacturer adapters module."""

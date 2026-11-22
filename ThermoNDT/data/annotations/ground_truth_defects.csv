@@ -1,0 +1,4 @@
+defect_id,type,center_x_px,center_y_px,diameter_mm,depth_mm,thermal_resistance
+1,Delamination,45,40,8.0,0.6,0.05
+2,Flat_Bottom_Void,115,45,12.0,1.2,0.08
+3,Porosity_Cluster,80,85,10.0,1.8,0.04
