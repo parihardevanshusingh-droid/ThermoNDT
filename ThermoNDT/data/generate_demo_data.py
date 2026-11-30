@@ -158,9 +158,30 @@ def generate_synthetic_pulsed_thermography_dataset(
     df_defects = pd.DataFrame(defects)
     df_defects.to_csv(ann_filename, index=False)
 
+    # 4. Save thermal sequence container (.SEQ file)
+    seq_filename = os.path.join(output_dir, "synthetic_thermal_sequence.seq")
+    import struct
+    header_1024 = bytearray(1024)
+    # Magic 0xFEED (Norpix/StreamPix standard)
+    struct.pack_into("<H", header_1024, 0, 0xFEED)
+    struct.pack_into("<I", header_1024, 546, width)
+    struct.pack_into("<I", header_1024, 550, height)
+    struct.pack_into("<I", header_1024, 554, 16)  # 16-bit
+    struct.pack_into("<I", header_1024, 558, 16)
+    struct.pack_into("<I", header_1024, 562, width * height * 2)
+    struct.pack_into("<I", header_1024, 570, num_frames)
+    struct.pack_into("<d", header_1024, 582, float(fps))
+
+    with open(seq_filename, "wb") as f_seq:
+        f_seq.write(header_1024)
+        for i in range(num_frames):
+            counts = np.clip(cube[:, :, i] * 100.0, 0, 65535).astype(np.uint16)
+            f_seq.write(counts.tobytes())
+
     return {
         "mat_file": mat_filename,
         "tiff_file": tiff_filename,
+        "seq_file": seq_filename,
         "annotations_file": ann_filename
     }
 

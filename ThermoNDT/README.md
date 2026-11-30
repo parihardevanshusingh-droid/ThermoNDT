@@ -21,6 +21,7 @@ ThermoNDT/
 │
 ├── ingestion/                  # Phase 1: Data Ingestion & Metadata Processing
 │   ├── mat_reader.py           # MATLAB v4, v6, v7, and v7.3 (HDF5) Reader
+│   ├── seq_reader.py           # Thermal Sequence (.SEQ) Reader (FLIR & Norpix)
 │   ├── image_reader.py         # 16-bit Radiometric TIFF stack & tabular reader
 │   ├── video_reader.py         # Thermal video reader (OpenCV AVI/MP4)
 │   ├── metadata_extractor.py   # Material thermophysics & inspection specs

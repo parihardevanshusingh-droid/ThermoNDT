@@ -22,6 +22,7 @@ An automated, research-grade software platform and scientific framework for **au
 │   │   └── generate_demo_data.py                          # Physics-Grounded Synthetic Dataset Generator
 │   ├── ingestion/                                         # Multi-Format Data Ingestion
 │   │   ├── mat_reader.py                                  # MATLAB v4, v6, v7, and v7.3 (HDF5) Reader
+│   │   ├── seq_reader.py                                  # Thermal Sequence (.SEQ) Reader (FLIR & Norpix)
 │   │   ├── image_reader.py                                # 16-Bit Radiometric TIFF Stacks & Tabular Data
 │   │   ├── video_reader.py                                # OpenCV Thermal Video (AVI, MP4) Reader
 │   │   ├── metadata_extractor.py                          # Material Thermophysical Library & Specifications

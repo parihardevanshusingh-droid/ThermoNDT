@@ -21,6 +21,7 @@ if APP_DIR not in sys.path:
 from ingestion.mat_reader import MatReader, ThermalSequence
 from ingestion.image_reader import ImageSequenceReader
 from ingestion.video_reader import VideoSequenceReader
+from ingestion.seq_reader import SeqReader
 from ingestion.metadata_extractor import InspectionMetadata, STANDARD_MATERIALS
 from data.generate_demo_data import generate_synthetic_pulsed_thermography_dataset
 
@@ -110,8 +111,8 @@ if input_source == "Use Preloaded Synthetic Demonstration Data":
 else:
     uploaded_file = st.sidebar.file_uploader(
         "Upload Thermal File",
-        type=["mat", "tif", "tiff", "avi", "mp4", "csv", "xlsx", "png", "jpg"],
-        help="Upload MATLAB MAT cubes, multi-page radiometric TIFFs, thermal videos, or tabular CSVs (Up to 1 GB)."
+        type=["mat", "tif", "tiff", "seq", "avi", "mp4", "csv", "xlsx", "png", "jpg"],
+        help="Upload MATLAB MAT cubes, FLIR/Norpix .SEQ streams, multi-page radiometric TIFFs, thermal videos, or tabular CSVs (Up to 1 GB)."
     )
 
     if uploaded_file is not None:
@@ -136,6 +137,22 @@ else:
                     st.session_state.thermal_sequence = seq
                     st.session_state.current_file_name = uploaded_file.name
                     st.sidebar.success(f"Loaded '{selected_var}' ({seq.num_frames} frames, {seq.height}x{seq.width})")
+
+            elif file_ext == ".seq":
+                st.sidebar.markdown("**FLIR / Norpix .SEQ Stream Inspector:**")
+                fps_input = st.sidebar.number_input("Acquisition Frame Rate (Hz)", min_value=1.0, max_value=1000.0, value=50.0)
+                custom_dim = st.sidebar.checkbox("Custom Resolution Override (for headerless raw .seq)", value=False)
+                c_w, c_h = None, None
+                if custom_dim:
+                    c_col1, c_col2 = st.sidebar.columns(2)
+                    c_w = c_col1.number_input("Width (px)", min_value=16, max_value=4096, value=640)
+                    c_h = c_col2.number_input("Height (px)", min_value=16, max_value=4096, value=512)
+
+                if st.sidebar.button("Reconstruct .SEQ Stream", use_container_width=True):
+                    seq = SeqReader.read_seq(tmp_path, fps=fps_input, width=c_w, height=c_h)
+                    st.session_state.thermal_sequence = seq
+                    st.session_state.current_file_name = uploaded_file.name
+                    st.sidebar.success(f"Decoded {seq.num_frames} frames ({seq.height}x{seq.width}) from .SEQ file")
 
             elif file_ext in [".tif", ".tiff"]:
                 fps_input = st.sidebar.number_input("Frame Rate (Hz)", value=50.0)

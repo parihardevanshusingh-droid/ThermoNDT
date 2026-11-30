@@ -10,6 +10,7 @@ import numpy as np
 from ingestion.camera_adapters.base_adapter import BaseCameraAdapter
 from ingestion.image_reader import ImageSequenceReader
 from ingestion.mat_reader import ThermalSequence
+from ingestion.seq_reader import SeqReader
 
 
 class FlirCameraAdapter(BaseCameraAdapter):
@@ -18,16 +19,18 @@ class FlirCameraAdapter(BaseCameraAdapter):
     def __init__(self, camera_model: str = "FLIR_SC655", config: Optional[Dict[str, Any]] = None):
         super().__init__(camera_model=camera_model, config=config)
 
-    def read_radiometric_export(self, file_path: str) -> ThermalSequence:
-        """Read FLIR radiometric export file."""
+    def read_radiometric_export(self, file_path: str, fps: float = 50.0) -> ThermalSequence:
+        """Read FLIR radiometric export file (.seq, .tiff, .csv, image)."""
         if not os.path.exists(file_path):
             raise FileNotFoundError(f"FLIR export file not found: {file_path}")
 
         ext = os.path.splitext(file_path)[1].lower()
-        if ext in [".tif", ".tiff"]:
-            seq = ImageSequenceReader.read_tiff_stack(file_path)
+        if ext == ".seq":
+            seq = SeqReader.read_seq(file_path, fps=fps)
+        elif ext in [".tif", ".tiff"]:
+            seq = ImageSequenceReader.read_tiff_stack(file_path, fps=fps)
         elif ext in [".csv", ".xlsx", ".xls"]:
-            seq = ImageSequenceReader.read_csv_or_excel(file_path)
+            seq = ImageSequenceReader.read_csv_or_excel(file_path, fps=fps)
         else:
             seq = ImageSequenceReader.read_image(file_path)
 

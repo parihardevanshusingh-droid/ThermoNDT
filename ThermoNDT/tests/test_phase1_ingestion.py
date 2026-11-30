@@ -17,6 +17,7 @@ if root_dir not in sys.path:
 
 from ingestion.mat_reader import MatReader, ThermalSequence
 from ingestion.image_reader import ImageSequenceReader
+from ingestion.seq_reader import SeqReader
 from ingestion.metadata_extractor import InspectionMetadata, STANDARD_MATERIALS
 from ingestion.camera_adapters.flir_adapter import FlirCameraAdapter
 from data.generate_demo_data import generate_synthetic_pulsed_thermography_dataset
@@ -39,6 +40,7 @@ class TestPhase1Ingestion(unittest.TestCase):
         )
         cls.mat_path = cls.files["mat_file"]
         cls.tiff_path = cls.files["tiff_file"]
+        cls.seq_path = cls.files["seq_file"]
 
     def test_mat_inspection(self):
         """Test variable inspection without loading entire data."""
@@ -93,6 +95,24 @@ class TestPhase1Ingestion(unittest.TestCase):
         self.assertEqual(seq.height, 60)
         self.assertEqual(seq.width, 80)
         self.assertEqual(seq.data.shape, (30, 60, 80))
+
+    def test_seq_file_ingestion(self):
+        """Test reading thermal sequence container (.SEQ) files."""
+        seq = SeqReader.read_seq(self.seq_path, fps=20.0)
+        self.assertIsInstance(seq, ThermalSequence)
+        self.assertEqual(seq.num_frames, 30)
+        self.assertEqual(seq.height, 60)
+        self.assertEqual(seq.width, 80)
+        self.assertEqual(seq.data.shape, (30, 60, 80))
+        # Verify calibrated temperature values
+        self.assertTrue(np.all(seq.data > 250.0))
+        self.assertTrue(np.all(seq.data < 400.0))
+
+        # Test FLIR adapter delegation to SEQ
+        adapter = FlirCameraAdapter()
+        seq_adapter = adapter.read_radiometric_export(self.seq_path, fps=20.0)
+        self.assertEqual(seq_adapter.num_frames, 30)
+        self.assertEqual(seq_adapter.metadata.get("camera_manufacturer"), "FLIR Systems")
 
     def test_metadata_validation(self):
         """Test metadata checks and out-of-bounds trigger frame handling."""
