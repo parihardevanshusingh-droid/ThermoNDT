@@ -48,8 +48,8 @@ echo [INFO] URL: http://localhost:8501
 echo [INFO] Close this command window or press Ctrl+C to stop the server.
 echo.
 
-:: Launch Streamlit app
-"%PYTHON_EXEC%" -m streamlit run app.py --browser.gatherUsageStats false
+:: Launch Streamlit app with 1 GB (1024 MB) upload limit
+"%PYTHON_EXEC%" -m streamlit run app.py --server.maxUploadSize 1024 --browser.gatherUsageStats false
 
 if errorlevel 1 (
     echo.

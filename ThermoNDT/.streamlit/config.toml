@@ -1,0 +1,7 @@
+[server]
+# Maximum size in megabytes for uploaded files (1 GB = 1024 MB)
+maxUploadSize = 1024
+enableXsrfProtection = false
+
+[browser]
+gatherUsageStats = false

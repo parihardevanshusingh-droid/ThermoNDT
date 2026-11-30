@@ -111,7 +111,7 @@ else:
     uploaded_file = st.sidebar.file_uploader(
         "Upload Thermal File",
         type=["mat", "tif", "tiff", "avi", "mp4", "csv", "xlsx", "png", "jpg"],
-        help="Upload MATLAB MAT cubes, multi-page radiometric TIFFs, thermal videos, or tabular CSVs."
+        help="Upload MATLAB MAT cubes, multi-page radiometric TIFFs, thermal videos, or tabular CSVs (Up to 1 GB)."
     )
 
     if uploaded_file is not None:
