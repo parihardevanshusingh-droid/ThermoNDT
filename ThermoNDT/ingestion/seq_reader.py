@@ -120,6 +120,7 @@ class SeqReader:
             raise ValueError("No valid FFF frame records located in FLIR SEQ file.")
 
         frame_w, frame_h = None, None
+        planck_params: Optional[Dict[str, float]] = None
 
         for count, idx in enumerate(indices):
             if max_frames and count >= max_frames:
@@ -132,55 +133,95 @@ class SeqReader:
             if len(frame_chunk) < 64:
                 continue
 
-            # Parse directory offset and count
-            dir_offset = struct.unpack("<I", frame_chunk[12:16])[0]
-            dir_entries = struct.unpack("<I", frame_chunk[16:20])[0]
+            # Standard FLIR FFF header:
+            # 0..3: 'FFF\x00', 4..19: creator, 20..23: version, 24..27: index offset, 28..31: num entries
+            ver_be = struct.unpack(">I", frame_chunk[20:24])[0]
+            ver_le = struct.unpack("<I", frame_chunk[20:24])[0]
+            if 1 <= ver_le <= 1000 and not (1 <= ver_be <= 1000):
+                endian = "<"
+            else:
+                endian = ">"
 
-            # Look through directory entries to find raw pixel tag
-            # Standard FLIR FFF tags: 1 = Raw Data, 2 = Camera Info
+            dir_offset = struct.unpack(endian + "I", frame_chunk[24:28])[0]
+            dir_entries = struct.unpack(endian + "I", frame_chunk[28:32])[0]
+
+            # Fallback for non-standard legacy headers
+            if dir_offset == 0 or dir_offset >= len(frame_chunk) or dir_entries == 0 or dir_entries > 64:
+                dir_offset = struct.unpack("<I", frame_chunk[12:16])[0]
+                dir_entries = struct.unpack("<I", frame_chunk[16:20])[0]
+                endian = "<"
+
+            # Scan FFF directory entries (each 32 bytes)
+            # Tag 1 = Raw Data, Tag 32 (0x20) = Camera Info (Planck constants)
             pixel_offset = None
             pixel_len = None
 
             cur_dir = dir_offset
-            for _ in range(min(dir_entries, 32)):
+            for _ in range(min(dir_entries, 64)):
                 if cur_dir + 32 > len(frame_chunk):
                     break
-                tag_type, tag_sub, tag_ver, t_off, t_len = struct.unpack("<HHIII", frame_chunk[cur_dir:cur_dir + 16])
+                tag_type, tag_sub, tag_ver, tag_id, t_off, t_len = struct.unpack(
+                    endian + "HHIIII", frame_chunk[cur_dir:cur_dir + 20]
+                )
                 if tag_type == 1:  # Raw image data
                     pixel_offset = t_off
                     pixel_len = t_len
+                elif tag_type == 32 and planck_params is None and t_off + 200 <= len(frame_chunk):
+                    # Extract embedded FLIR CameraInfo Planck constants where valid
+                    try:
+                        ci = frame_chunk[t_off:t_off + t_len]
+                        if len(ci) >= 120:
+                            r1, b, f_val = struct.unpack("<fff", ci[88:100])
+                            o_val = struct.unpack("<i", ci[100:104])[0]
+                            r2 = struct.unpack("<f", ci[104:108])[0]
+                            if r1 > 100.0 and 500.0 < b < 5000.0 and r2 > 0:
+                                planck_params = {"R1": r1, "B": b, "F": f_val if f_val > 0 else 1.0, "O": float(o_val), "R2": r2}
+                    except Exception:
+                        pass
                 cur_dir += 32
 
             if pixel_offset and pixel_len and (pixel_offset + pixel_len <= len(frame_chunk)):
-                # If dimensions are not yet known, check camera info or infer from length
-                if frame_w is None or frame_h is None:
-                    # In standard FLIR, pixel data starts with a 32-byte header containing width and height
-                    raw_header = frame_chunk[pixel_offset:pixel_offset + 32]
-                    # Common header: bytes 0-1 width, bytes 2-3 height
-                    cand_w, cand_h = struct.unpack("<HH", raw_header[:4])
-                    if cand_w in [640, 320, 160, 1024, 1280, 80] and cand_h in [512, 480, 256, 240, 120, 1024]:
-                        frame_w, frame_h = cand_w, cand_h
-                        pixels_bytes = frame_chunk[pixel_offset + 32:pixel_offset + 32 + frame_w * frame_h * 2]
-                    else:
-                        # Infer dimensions from total pixel_len assuming uint16 (2 bytes/pixel)
-                        total_pixels = pixel_len // 2
-                        for w, h in cls.COMMON_IR_RESOLUTIONS:
-                            if w * h == total_pixels:
-                                frame_w, frame_h = w, h
-                                break
-                        pixels_bytes = frame_chunk[pixel_offset:pixel_offset + (frame_w * frame_h * 2 if frame_w else pixel_len)]
-                else:
-                    # Dimensions already established
-                    pixels_bytes = frame_chunk[pixel_offset + 32:pixel_offset + 32 + frame_w * frame_h * 2]
-                    if len(pixels_bytes) < frame_w * frame_h * 2:
-                        pixels_bytes = frame_chunk[pixel_offset:pixel_offset + frame_w * frame_h * 2]
+                raw_header = frame_chunk[pixel_offset:pixel_offset + 32]
+                px_endian = "<"
+                if len(raw_header) >= 8:
+                    cand_w_le, cand_h_le = struct.unpack("<HH", raw_header[2:6])
+                    cand_w_be, cand_h_be = struct.unpack(">HH", raw_header[2:6])
+                    cand_w0, cand_h0 = struct.unpack("<HH", raw_header[0:4])
+                    valid_w = {640, 512, 384, 320, 256, 160, 1024, 1280, 80}
+                    valid_h = {512, 480, 288, 256, 240, 120, 1024, 720, 60}
+                    if cand_w_le in valid_w and cand_h_le in valid_h:
+                        frame_w, frame_h = cand_w_le, cand_h_le
+                        px_endian = "<"
+                    elif cand_w_be in valid_w and cand_h_be in valid_h:
+                        frame_w, frame_h = cand_w_be, cand_h_be
+                        px_endian = ">"
+                    elif cand_w0 in valid_w and cand_h0 in valid_h:
+                        frame_w, frame_h = cand_w0, cand_h0
+                        px_endian = "<"
 
-                if frame_w and frame_h and len(pixels_bytes) >= frame_w * frame_h * 2:
-                    frame_arr = np.frombuffer(pixels_bytes[:frame_w * frame_h * 2], dtype=np.uint16).reshape((frame_h, frame_w))
-                    # Convert raw counts to temperature (Kelvin)
-                    temp_k = cls._convert_counts_to_kelvin(frame_arr)
-                    frames.append(temp_k)
-                    timestamps.append(count / fps)
+                if frame_w is None or frame_h is None:
+                    total_pixels = max(0, (pixel_len - 32)) // 2
+                    for w, h in cls.COMMON_IR_RESOLUTIONS:
+                        if w * h == total_pixels or w * h == (pixel_len // 2):
+                            frame_w, frame_h = w, h
+                            break
+
+                if frame_w and frame_h:
+                    nbytes = frame_w * frame_h * 2
+                    if pixel_offset + 32 + nbytes <= len(frame_chunk):
+                        pixels_bytes = frame_chunk[pixel_offset + 32:pixel_offset + 32 + nbytes]
+                    else:
+                        pixels_bytes = frame_chunk[pixel_offset:pixel_offset + nbytes]
+
+                    if len(pixels_bytes) >= nbytes:
+                        dt_u16 = np.dtype(px_endian + "u2")
+                        frame_arr = np.frombuffer(pixels_bytes[:nbytes], dtype=dt_u16).reshape((frame_h, frame_w))
+                        if planck_params:
+                            temp_k = cls._apply_planck_calibration(frame_arr, planck_params)
+                        else:
+                            temp_k = cls._convert_counts_to_kelvin(frame_arr)
+                        frames.append(temp_k)
+                        timestamps.append(count / fps)
 
         if not frames:
             raise ValueError("Failed to extract valid radiometric frames from FLIR FFF records.")
@@ -465,3 +506,26 @@ class SeqReader:
             return arr + 273.15  # Convert Celsius to Kelvin
 
         return arr
+
+    @staticmethod
+    def _apply_planck_calibration(counts_arr: np.ndarray, params: Dict[str, float]) -> np.ndarray:
+        """
+        Apply FLIR radiometric Planck calibration formula:
+        T_K = B / ln( R1 / (R2 * (S - O)) + F )
+        """
+        r1 = params.get("R1", 21106.77)
+        b = params.get("B", 1501.0)
+        f_val = params.get("F", 1.0)
+        o_val = params.get("O", -7340.0)
+        r2 = params.get("R2", 0.012545)
+
+        raw = counts_arr.astype(np.float64)
+        denom = r2 * (raw - o_val)
+        denom = np.where(np.abs(denom) < 1e-6, 1e-6, denom)
+        inside_log = (r1 / denom) + f_val
+        inside_log = np.maximum(inside_log, 1.0001)
+        temp_k = b / np.log(inside_log)
+        # Sanity check: fall back to heuristic if calibration yields unphysical range
+        if float(np.median(temp_k)) < 150.0 or float(np.median(temp_k)) > 2000.0:
+            return SeqReader._convert_counts_to_kelvin(counts_arr)
+        return temp_k.astype(np.float32)

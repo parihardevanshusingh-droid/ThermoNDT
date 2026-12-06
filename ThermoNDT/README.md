@@ -80,18 +80,22 @@ The interactive dashboard will open in your default browser at `http://localhost
 ## 5. Development Roadmap Status
 
 - [x] **Phase 1: Data Ingestion & Sequence Reconstruction** (Completed)
-  - Universal MATLAB `.mat` file reader (v4/v6/v7 and v7.3 HDF5).
-  - Multi-page 16-bit radiometric TIFF stack loader.
-  - Video and tabular CSV/Excel readers.
-  - Variable inspector, auto-detection, and dimension standardization to `(N_frames, H, W)`.
-  - Material thermophysical property library (CFRP, Steel, Aluminum, PMMA, PVC).
-  - Interactive 2D thermal playback and pixel transient probe.
-  - 100% test coverage with automated unit tests.
-- [ ] **Phase 2: Thermal Preprocessing & Denoising** (Next Phase)
-- [ ] **Phase 3: Thermography Algorithms (TSR, PPT, PCT, PLSR)**
-- [ ] **Phase 4: Defect Detection & Contour Segmentation**
-- [ ] **Phase 5: Machine Learning Classification & Regression**
-- [ ] **Phase 6: Deep Learning (U-Net & Attention Networks)**
-- [ ] **Phase 7: Physics-Informed Neural Networks (PINN Depth Inversion)**
-- [ ] **Phase 8: Complete Application & Report Generation**
-- [ ] **Phase 9: Experimental Validation & Benchmarking**
+  - Universal MATLAB `.mat` reader (v4/v6/v7 and v7.3 HDF5) with axis-order overrides.
+  - FLIR FFF / Norpix `.seq` stream reader with Planck calibration parsing.
+  - Multi-page 16-bit radiometric TIFF stack, video, and tabular CSV/Excel readers.
+  - FLIR-style IR Viewer (Auto-AGC Level/Span, FLIR Ironbow palette, °C/K toggle, Rotate/Flip).
+- [x] **Phase 2: Thermal Preprocessing & Denoising** (Completed)
+  - Bad-pixel handling, spatial Median/Gaussian/NLM, Savitzky–Golay temporal smoothing, illumination flattening, DAC, and CLAHE.
+- [x] **Phase 3: Thermography Algorithms (TSR, PPT, PCT, PLSR, HOS)** (Completed)
+  - Vectorized TSR polynomial derivatives, FFT PPT phase/amplitude, SVD PCT EOFs, NIPALS PLSR, and Skewness/Kurtosis.
+- [x] **Phase 4: Defect Detection & Geometric Sizing** (Completed)
+  - MAD/Otsu segmentation, contour separation, bounding boxes, centroids, and calibrated mm dimensions.
+- [x] **Phase 5: Machine Learning Classification & Anomaly Detection** (Completed)
+  - Isolation Forest, K-Means, GMM, Random Forest/SVM classifier (defaults to `Unknown Thermal Anomaly` when untrained), and depth regression.
+- [x] **Phase 6: Deep Learning (U-Net, Autoencoder, LSTM, CNN)** (Completed)
+  - PyTorch U-Net, unsupervised ConvAutoencoder anomaly scoring, LSTM, and CNN modules.
+- [x] **Phase 7: Physics-Informed Neural Networks (PINN Depth Inversion)** (Completed)
+  - PyTorch Autograd transient heat conduction PDE loss, unsupervised diffusivity/residual inversion, and TSR/PPT/PINN depth estimation with uncertainty bounds.
+- [x] **Phase 8: Complete Application & Report Generation** (Completed)
+  - Full multi-tab Streamlit dashboard with downloadable PDF, Excel, CSV, and PNG reports.
+- [ ] **Phase 9: Experimental Validation & Benchmarking** (Requires physical laboratory reference step-wedge specimens)

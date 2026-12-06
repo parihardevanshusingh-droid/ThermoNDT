@@ -176,10 +176,12 @@ class MatReader:
         variable_name: Optional[str] = None,
         time_variable: Optional[str] = None,
         default_fps: float = 50.0,
-        spatial_pitch_mm: Optional[float] = None
+        spatial_pitch_mm: Optional[float] = None,
+        axis_order: str = "auto"
     ) -> ThermalSequence:
         """
         Load and reconstruct the thermal sequence into standard (N_frames, H, W) format.
+        Supports axis_order: 'auto', '(H, W, Frames)', '(Frames, H, W)', '(W, H, Frames)'.
         """
         if variable_name is None:
             variable_name = self.autodetect_thermal_matrix()
@@ -197,7 +199,7 @@ class MatReader:
         raw_array = np.asarray(raw_array, dtype=np.float32)
 
         # Reconstruct into standard (N_frames, Height, Width)
-        standardized_data = self._standardize_cube_dimensions(raw_array)
+        standardized_data = self._standardize_cube_dimensions(raw_array, axis_order=axis_order)
 
         # Validate values
         if np.isnan(standardized_data).any() or np.isinf(standardized_data).any():
@@ -265,30 +267,36 @@ class MatReader:
             return mat_dict[var_name]
 
     @staticmethod
-    def _standardize_cube_dimensions(arr: np.ndarray) -> np.ndarray:
+    def _standardize_cube_dimensions(arr: np.ndarray, axis_order: str = "auto") -> np.ndarray:
         """
         Standardize array to shape (N_frames, Height, Width).
         Handles formats:
-          - (H, W, N_t) -> standard MATLAB format: permute to (N_t, H, W)
-          - (N_t, H, W) -> already in standard format
-          - (H, W) -> single frame, expand to (1, H, W)
-          - (N_t, N_pixels) -> 2D unfolded raster, requires external reshaping
+          - '(H, W, Frames)' -> permute (2, 0, 1)
+          - '(W, H, Frames)' -> permute (2, 1, 0)
+          - '(Frames, H, W)' -> keep as (0, 1, 2)
+          - 'auto'           -> infer using common IR sensor shapes or axis lengths
         """
         if arr.ndim == 2:
             return arr[np.newaxis, :, :]
 
         if arr.ndim == 3:
-            d0, d1, d2 = arr.shape
-            # If the third dimension is significantly larger than d0 and d1, or if d0 == d1
-            # In MATLAB, 3D thermal cubes are almost universally stored as (Height, Width, Frames)
-            if d2 > d0 and d2 > d1:
-                # (H, W, N_t) -> (N_t, H, W)
+            if axis_order == "(H, W, Frames)":
                 return np.transpose(arr, (2, 0, 1))
-            elif d0 > d1 and d0 > d2:
-                # (N_t, H, W) -> already standard
+            if axis_order == "(W, H, Frames)":
+                return np.transpose(arr, (2, 1, 0))
+            if axis_order == "(Frames, H, W)":
                 return arr
-            else:
-                # Heuristic: assume (H, W, N_t) if d0 and d1 look like spatial sensor dims (e.g. 240, 320)
+
+            d0, d1, d2 = arr.shape
+            common_widths = {640, 512, 384, 320, 256, 160, 1280, 1024}
+            common_heights = {512, 480, 288, 256, 240, 120, 1024, 720}
+            # Standard MATLAB export is (H, W, N_t)
+            if (d0 in common_heights and d1 in common_widths) or (d2 > d0 and d2 > d1):
                 return np.transpose(arr, (2, 0, 1))
+            # Standard Python/NumPy export is (N_t, H, W)
+            if (d1 in common_heights and d2 in common_widths) or (d0 > d1 and d0 > d2):
+                return arr
+            # Default fallback: assume MATLAB (H, W, N_t)
+            return np.transpose(arr, (2, 0, 1))
 
         raise ValueError(f"Unsupported array dimensionality: {arr.ndim}. Expected 2D or 3D thermal array.")
