@@ -25,7 +25,7 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
-from ingestion.mat_reader import MatReader, ThermalSequence
+from ingestion.mat_reader import MatReader, ThermalSequence, MatDimensionAnalyzer
 from ingestion.image_reader import ImageSequenceReader
 from ingestion.video_reader import VideoSequenceReader
 from ingestion.seq_reader import SeqReader
@@ -123,11 +123,13 @@ def apply_display_orientation(cube: np.ndarray, rot_deg: int, flip_h: bool, flip
 
 
 def to_display_unit(arr: np.ndarray, unit: str) -> np.ndarray:
-    """Convert Kelvin cube/frame to Celsius if requested and values look like Kelvin."""
+    """Convert Kelvin cube/frame to Celsius when valid Kelvin range, preserving raw sensor counts."""
     mean_v = float(np.mean(arr))
-    if unit == "Celsius (°C)" and mean_v > 180.0:
+    if unit == "Native / Raw":
+        return arr
+    if unit == "Celsius (°C)" and (200.0 <= mean_v <= 600.0):
         return arr - 273.15
-    if unit == "Kelvin (K)" and mean_v < 150.0:
+    if unit == "Kelvin (K)" and (-50.0 <= mean_v < 150.0):
         return arr + 273.15
     return arr
 
@@ -326,20 +328,82 @@ else:
                     var_names,
                     index=var_names.index(auto_var) if auto_var in var_names else 0
                 )
-                axis_order = st.sidebar.selectbox(
-                    "MAT Cube Dimension Order",
-                    ["auto", "(H, W, Frames)", "(Frames, H, W)", "(W, H, Frames)"],
-                    index=0,
-                    help="Change this if your thermal frame looks sliced or sideways."
-                )
+
+                var_info = vars_dict.get(selected_var, {})
+                raw_shape = var_info.get("shape") or ()
+                st.sidebar.markdown("**MAT File Information**")
+                st.sidebar.caption(f"Detected array shape: `{raw_shape}` | dtype: `{var_info.get('dtype')}`")
+
+                with st.sidebar.expander("Inspect All MAT Variables"):
+                    v_rows = [
+                        {"Name": k, "Shape": str(v.get("shape")), "Dtype": v.get("dtype"), "Ndim": v.get("ndim")}
+                        for k, v in vars_dict.items()
+                    ]
+                    st.dataframe(pd.DataFrame(v_rows), use_container_width=True, hide_index=True)
+
+                squeezed_shape = tuple(d for d in raw_shape if d > 1)
+                t_ax_sel, h_ax_sel, w_ax_sel = None, 0, 1
+                slice_4d = 0
+                axes_valid = True
+
+                if len(squeezed_shape) >= 3:
+                    try:
+                        sugg = reader.suggest_dimensions(selected_var)
+                        st.sidebar.caption(f"Auto-Suggestion ({sugg.confidence}): {sugg.reason}")
+                        if sugg.requires_user_confirmation:
+                            st.sidebar.warning("Confirm axis assignment below if frame resolution looks swapped.")
+                        def_t = sugg.temporal_axis if sugg.temporal_axis is not None else 2
+                        def_h = sugg.height_axis
+                        def_w = sugg.width_axis
+                    except Exception:
+                        def_t, def_h, def_w = 2, 1, 0
+
+                    if len(squeezed_shape) > 3:
+                        slice_4d = int(st.sidebar.number_input("4D Slice Index (Axis 0)", 0, squeezed_shape[0] - 1, 0))
+                        squeezed_shape = squeezed_shape[1:4]
+
+                    ax_opts = [0, 1, 2]
+                    c_ax1, c_ax2, c_ax3 = st.sidebar.columns(3)
+                    t_ax_sel = c_ax1.selectbox("Temporal Axis", ax_opts, index=def_t, help="Axis representing frame count")
+                    h_ax_sel = c_ax2.selectbox("Height Axis (Rows)", ax_opts, index=def_h, help="Spatial Y rows")
+                    w_ax_sel = c_ax3.selectbox("Width Axis (Cols)", ax_opts, index=def_w, help="Spatial X columns")
+
+                    if len({t_ax_sel, h_ax_sel, w_ax_sel}) != 3:
+                        st.sidebar.error("Temporal, Height, and Width axes must be 3 distinct axes!")
+                        axes_valid = False
+                    else:
+                        nf_prev = squeezed_shape[t_ax_sel]
+                        nh_prev = squeezed_shape[h_ax_sel]
+                        nw_prev = squeezed_shape[w_ax_sel]
+                        st.sidebar.info(
+                            f"**Number of frames:** {nf_prev}  \n"
+                            f"**Frame resolution (W × H):** {nw_prev} × {nh_prev}  \n"
+                            f"**Standard shape:** `({nf_prev}, {nh_prev}, {nw_prev})`"
+                        )
+                elif len(squeezed_shape) == 2:
+                    t_ax_sel = None
+                    orient_2d = st.sidebar.radio("2D Orientation", ["(Height, Width)", "(Width, Height)"], index=0)
+                    h_ax_sel, w_ax_sel = (0, 1) if orient_2d == "(Height, Width)" else (1, 0)
+                    st.sidebar.info(f"2D Single Frame -> `({squeezed_shape[h_ax_sel]}, {squeezed_shape[w_ax_sel]})`")
+                else:
+                    st.sidebar.error(f"Selected variable shape {raw_shape} is not a 2D/3D/4D thermal array.")
+                    axes_valid = False
+
                 fps_input = st.sidebar.number_input("Frame Rate (Hz)", min_value=1.0, max_value=1000.0, value=50.0)
-                if st.sidebar.button("Load & Reconstruct .MAT", use_container_width=True):
-                    seq = reader.read_sequence(variable_name=selected_var, default_fps=fps_input, axis_order=axis_order)
+                if st.sidebar.button("Load & Reconstruct .MAT", use_container_width=True, disabled=not axes_valid):
+                    seq = reader.read_sequence(
+                        variable_name=selected_var,
+                        default_fps=fps_input,
+                        temporal_axis=t_ax_sel,
+                        height_axis=h_ax_sel,
+                        width_axis=w_ax_sel,
+                        slice_index_4d=slice_4d,
+                    )
                     st.session_state.thermal_sequence = seq
                     st.session_state.current_file_name = uploaded_file.name
                     st.session_state.analysis_results = None
                     st.session_state.pinn_results = None
-                    st.sidebar.success(f"Loaded '{selected_var}': {seq.num_frames} frames ({seq.height}×{seq.width})")
+                    st.sidebar.success(f"Loaded '{selected_var}': {seq.num_frames} frames ({seq.width}×{seq.height})")
 
             elif file_ext == ".seq":
                 fps_input = st.sidebar.number_input("Frame Rate (Hz)", min_value=1.0, max_value=1000.0, value=50.0)
@@ -503,13 +567,21 @@ else:
     # TAB 1: FLIR-STYLE IR VIEWER
     # ---------------------------------------------------------
     with t_viewer:
+        val_note = seq.metadata.get("value_interpretation", "")
+        if "Raw Digital" in val_note:
+            st.warning(f"ℹ️ {val_note}. Values are preserved unmodified; apply radiometric calibration constants before reporting absolute °C/K.")
+
         c_ctrl1, c_ctrl2, c_ctrl3, c_ctrl4 = st.columns([2.2, 1.3, 1.2, 1.3])
         with c_ctrl1:
-            frame_idx = st.slider("Frame Index", 0, n_frames - 1, int(min(flash_idx_safe + 8, n_frames - 1)))
+            if n_frames > 1:
+                frame_idx = st.slider("Frame Index", 0, n_frames - 1, int(min(flash_idx_safe + 8, n_frames - 1)))
+            else:
+                frame_idx = 0
+                st.caption("Single 2D Thermal Frame (1 frame)")
         with c_ctrl2:
             palette_choice = st.selectbox("IR Palette", ["FLIR Ironbow", "inferno", "plasma", "jet", "gray"], index=0)
         with c_ctrl3:
-            temp_unit = st.selectbox("Temp Unit", ["Celsius (°C)", "Kelvin (K)"], index=0)
+            temp_unit = st.selectbox("Display Unit", ["Celsius (°C)", "Kelvin (K)", "Native / Raw"], index=0)
         with c_ctrl4:
             agc_mode = st.selectbox("Contrast Mode", ["Auto AGC (FLIR-Style)", "Manual Level/Span", "Full Min-Max"], index=0)
 
@@ -521,26 +593,64 @@ else:
         elif agc_mode == "Manual Level/Span":
             s_c1, s_c2 = st.columns(2)
             p2, p98 = float(np.percentile(disp_frame, 2.0)), float(np.percentile(disp_frame, 98.0))
-            zmin = s_c1.slider("Level Min", f_min, f_max, p2, step=max((f_max - f_min) / 100.0, 0.01))
-            zmax = s_c2.slider("Level Max", f_min, f_max, max(p98, zmin + 0.05), step=max((f_max - f_min) / 100.0, 0.01))
+            if f_max > f_min:
+                zmin = s_c1.slider("Level Min", f_min, f_max, p2, step=max((f_max - f_min) / 100.0, 0.01))
+                zmax = s_c2.slider("Level Max", f_min, f_max, max(p98, min(f_max, zmin + 0.05)), step=max((f_max - f_min) / 100.0, 0.01))
+            else:
+                zmin, zmax = f_min, f_max + 1e-4
         else:
-            zmin, zmax = f_min, f_max
+            zmin, zmax = f_min, f_max if f_max > f_min else f_min + 1e-4
 
         scale_arg = FLIR_IRONBOW_SCALE if palette_choice == "FLIR Ironbow" else palette_choice
         curr_t = seq.time[frame_idx] if len(seq.time) > frame_idx else frame_idx / seq.fps
-        unit_sym = "°C" if "Celsius" in temp_unit else "K"
+        if temp_unit == "Native / Raw":
+            unit_sym = "Value"
+        elif "Celsius" in temp_unit and (200.0 <= float(np.mean(oriented_cube[frame_idx])) <= 600.0 or float(np.mean(oriented_cube[frame_idx])) < 150.0):
+            unit_sym = "°C"
+        else:
+            unit_sym = "K"
 
-        fig_ir = px.imshow(
-            disp_frame,
-            zmin=zmin,
-            zmax=zmax,
-            color_continuous_scale=scale_arg,
-            labels={"x": "X (px)", "y": "Y (px)", "color": f"Temp ({unit_sym})"},
-            title=f"IR Frame #{frame_idx} | t = {curr_t:.3f} s | Display Span: [{zmin:.2f}, {zmax:.2f}] {unit_sym}"
-        )
-        fig_ir.update_layout(height=520, margin=dict(l=15, r=15, t=45, b=15))
-        st.plotly_chart(fig_ir, use_container_width=True)
-        st.caption(f"Radiometric Raw Stats -> Min: {f_min:.2f} {unit_sym} | Max: {f_max:.2f} {unit_sym} | Mean: {float(np.mean(disp_frame)):.2f} {unit_sym}")
+        ir_col, hist_col = st.columns([2.2, 1.0])
+        with ir_col:
+            fig_ir = px.imshow(
+                disp_frame,
+                zmin=zmin,
+                zmax=zmax,
+                color_continuous_scale=scale_arg,
+                labels={"x": "X (px)", "y": "Y (px)", "color": f"{unit_sym}"},
+                title=f"IR Frame #{frame_idx} ({cur_w}×{cur_h}) | t = {curr_t:.3f} s | Span: [{zmin:.2f}, {zmax:.2f}] {unit_sym}"
+            )
+            fig_ir.update_layout(height=490, margin=dict(l=15, r=15, t=45, b=15))
+            st.plotly_chart(fig_ir, use_container_width=True)
+        with hist_col:
+            fig_hist = px.histogram(
+                disp_frame.ravel(),
+                nbins=40,
+                title="Frame Value Distribution",
+                labels={"value": unit_sym}
+            )
+            fig_hist.update_layout(height=490, showlegend=False, margin=dict(l=10, r=10, t=45, b=15))
+            st.plotly_chart(fig_hist, use_container_width=True)
+
+        st.caption(f"Frame Stats -> Min: {f_min:.2f} {unit_sym} | Max: {f_max:.2f} {unit_sym} | Mean: {float(np.mean(disp_frame)):.2f} {unit_sym} | Shape: ({n_frames}, {cur_h}, {cur_w})")
+
+        if n_frames > 1:
+            with st.expander("🎬 Animate Complete Thermal Sequence"):
+                max_anim = st.slider("Max Animation Frames (Subsampled for smooth browser playback)", 10, min(60, n_frames), min(25, n_frames))
+                anim_idxs = np.linspace(0, n_frames - 1, max_anim, dtype=int)
+                anim_cube = to_display_unit(oriented_cube[anim_idxs], temp_unit)
+                _, az_min, az_max = ContrastEnhancer.apply_level_span(anim_cube, low_pct=2.0, high_pct=98.0)
+                fig_anim = px.imshow(
+                    anim_cube,
+                    animation_frame=0,
+                    zmin=az_min,
+                    zmax=az_max,
+                    color_continuous_scale=scale_arg,
+                    labels={"animation_frame": "Sample", "x": "X (px)", "y": "Y (px)"},
+                    title="Thermal Cooling Sequence Animation"
+                )
+                fig_anim.update_layout(height=480, margin=dict(l=10, r=10, t=45, b=10))
+                st.plotly_chart(fig_anim, use_container_width=True)
 
     # ---------------------------------------------------------
     # TAB 2: DEFECT DETECTION, SIZE & DEPTH RESULTS
