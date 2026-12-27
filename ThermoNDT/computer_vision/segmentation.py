@@ -55,13 +55,22 @@ class DefectSegmenter:
         return DefectSegmenter._morphological_cleanup(binary, min_area_px=min_area_px)
 
     @staticmethod
-    def _morphological_cleanup(binary_mask: np.ndarray, min_area_px: int = 12) -> np.ndarray:
-        """Remove speckle noise and fill small pinholes inside defect masks."""
+    def _morphological_cleanup(
+        binary_mask: np.ndarray,
+        min_area_px: int = 12,
+        close_ksize: int = 3
+    ) -> np.ndarray:
+        """
+        Remove isolated speckle noise and fill tiny pinholes without aggressively merging
+        nearby distinct defects (uses 3x3 close by default instead of 5x5).
+        """
         u8 = (binary_mask.astype(np.uint8)) * 255
         kernel_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-        kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         cleaned = cv2.morphologyEx(u8, cv2.MORPH_OPEN, kernel_open)
-        cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, kernel_close)
+        if close_ksize >= 3:
+            k = close_ksize | 1
+            kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+            cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, kernel_close)
 
         # Connected-component area filter
         num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(cleaned, connectivity=8)

@@ -27,9 +27,11 @@ class TestPhase1Ingestion(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        """Generate test data if not already present."""
-        cls.raw_dir = "C:/NDT Thermography/ThermoNDT/data/raw"
-        cls.ann_dir = "C:/NDT Thermography/ThermoNDT/data/annotations"
+        """Generate test data in an isolated temp directory (does not overwrite data/raw)."""
+        import tempfile
+        cls.tmp_dir = tempfile.mkdtemp(prefix="thermondt_phase1_")
+        cls.raw_dir = os.path.join(cls.tmp_dir, "raw")
+        cls.ann_dir = os.path.join(cls.tmp_dir, "annotations")
         cls.files = generate_synthetic_pulsed_thermography_dataset(
             output_dir=cls.raw_dir,
             annotations_dir=cls.ann_dir,
@@ -41,6 +43,11 @@ class TestPhase1Ingestion(unittest.TestCase):
         cls.mat_path = cls.files["mat_file"]
         cls.tiff_path = cls.files["tiff_file"]
         cls.seq_path = cls.files["seq_file"]
+
+    @classmethod
+    def tearDownClass(cls):
+        import shutil
+        shutil.rmtree(cls.tmp_dir, ignore_errors=True)
 
     def test_mat_inspection(self):
         """Test variable inspection without loading entire data."""

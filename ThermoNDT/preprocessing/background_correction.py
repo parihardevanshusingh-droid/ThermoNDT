@@ -21,9 +21,81 @@ class BackgroundCorrector:
         out = np.empty_like(cube, dtype=np.float32)
         for t in range(cube.shape[0]):
             f = cube[t].astype(np.float32)
-            bg = cv2.GaussianBlur(f, (ksize, ksize), sigmaX=sigma)
+            bg = cv2.GaussianBlur(f, (ksize, ksize), sigmaX=sigma, borderType=cv2.BORDER_REPLICATE)
             out[t] = f - bg
         return out
+
+    @staticmethod
+    def polynomial_surface_detrend_cube(
+        cube: np.ndarray,
+        order: int = 2,
+        n_iter: int = 2,
+        clip_sigma: float = 2.5,
+        max_fit_samples: int = 12000
+    ) -> tuple:
+        """
+        Robustly remove smooth non-uniform heating illumination per frame by fitting a 2D
+        polynomial surface using iteratively clipped least squares on sound-material pixels.
+        Unlike large-kernel Gaussian blur, this avoids defect ringing halos and border artefacts.
+        Returns (detrended_cube, background_surface_cube).
+        """
+        nt, h, w = cube.shape
+        y_full, x_full = np.mgrid[0:h, 0:w]
+        xn = (x_full - (w - 1) / 2.0) / max((w - 1) / 2.0, 1.0)
+        yn = (y_full - (h - 1) / 2.0) / max((h - 1) / 2.0, 1.0)
+
+        def _design_cols(xv: np.ndarray, yv: np.ndarray) -> np.ndarray:
+            cols = [np.ones_like(xv), xv, yv]
+            if order >= 2:
+                cols.extend([xv * xv, yv * yv, xv * yv])
+            if order >= 3:
+                cols.extend([xv ** 3, (xv ** 2) * yv, xv * (yv ** 2), yv ** 3])
+            return np.column_stack(cols).astype(np.float64)
+
+        A_full = _design_cols(xn.ravel(), yn.ravel())
+        # Subsample evenly on large frames for speed while keeping full-resolution evaluation
+        n_px = h * w
+        if n_px > max_fit_samples:
+            step = max(1, int(np.sqrt(n_px / max_fit_samples)))
+            sub_idx = np.zeros((h, w), dtype=bool)
+            sub_idx[::step, ::step] = True
+            fit_mask_flat = sub_idx.ravel()
+        else:
+            fit_mask_flat = np.ones(n_px, dtype=bool)
+
+        A_sub = A_full[fit_mask_flat]
+        detrended = np.empty_like(cube, dtype=np.float32)
+        bg_cube = np.empty_like(cube, dtype=np.float32)
+
+        for t in range(nt):
+            y_all = cube[t].ravel().astype(np.float64)
+            y_sub = y_all[fit_mask_flat]
+            inliers = np.isfinite(y_sub)
+            if inliers.sum() < A_sub.shape[1] + 4:
+                bg_cube[t] = float(np.nanmedian(y_all)) if np.isfinite(y_all).any() else 0.0
+                detrended[t] = cube[t] - bg_cube[t]
+                continue
+
+            coeffs = np.linalg.lstsq(A_sub[inliers], y_sub[inliers], rcond=None)[0]
+            for _ in range(n_iter):
+                resid = y_sub - (A_sub @ coeffs)
+                valid_r = resid[inliers]
+                med_r = float(np.median(valid_r))
+                mad_r = float(np.median(np.abs(valid_r - med_r)))
+                sig_r = max(1.4826 * mad_r, 1e-6)
+                # Asymmetric clipping rejects hot defects (positive outliers) and cold dead regions
+                new_inliers = np.isfinite(y_sub) & (np.abs(resid - med_r) <= clip_sigma * sig_r)
+                if new_inliers.sum() < A_sub.shape[1] + 4:
+                    break
+                inliers = new_inliers
+                coeffs = np.linalg.lstsq(A_sub[inliers], y_sub[inliers], rcond=None)[0]
+
+            bg_flat = (A_full @ coeffs).astype(np.float32)
+            bg_frame = bg_flat.reshape(h, w)
+            bg_cube[t] = bg_frame
+            detrended[t] = cube[t].astype(np.float32) - bg_frame
+
+        return detrended, bg_cube
 
     @staticmethod
     def polynomial_surface_detrend(frame: np.ndarray, order: int = 2) -> np.ndarray:

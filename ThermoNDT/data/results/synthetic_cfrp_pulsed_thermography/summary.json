@@ -1,0 +1,29 @@
+{
+  "metadata": {
+    "Source File": "synthetic_cfrp_pulsed_thermography.mat",
+    "Variable": "thermal_data",
+    "Raw Shape": "(120, 160, 100)",
+    "Standard Shape (N, H, W)": "(100, 120, 160)",
+    "Raw Dtype": "single",
+    "Value Interpretation": "Calibrated Kelvin (inferred from range 200-600)",
+    "NaN / Inf Count": "0 / 0",
+    "Temporal Consistent": "True",
+    "Frame Rate (Hz)": "25.000",
+    "Flash Trigger Frame": "5 (manual/embedded)",
+    "Spatial Pitch (mm/px)": "0.5000",
+    "Material": "CFRP",
+    "Thermal Diffusivity (m2/s)": "4.400e-07",
+    "Noise Floor Sigma": "0.00791"
+  },
+  "detection_summary": {
+    "total_candidates": 3,
+    "accepted_count": 3,
+    "confirmed_count": 3,
+    "potential_count": 0,
+    "rejected_count": 0,
+    "is_cooling_sequence": true,
+    "global_noise_sigma": 0.007907,
+    "min_consecutive_frames_required": 10
+  },
+  "extra": {}
+}

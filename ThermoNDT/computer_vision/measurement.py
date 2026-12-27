@@ -38,13 +38,21 @@ class DefectMeasurement:
     equivalent_diameter_mm: Optional[float] = None
     perimeter_mm: Optional[float] = None
 
-    # Classification, Depth & Confidence (populated by downstream modules)
+    # Classification, Thermal Metrics, Depth & Confidence (populated by pipeline/downstream modules)
+    detection_status: str = "Potential Anomaly"
     category: str = "Unknown Thermal Anomaly"
     confidence_score: float = 0.0
+    max_temperature: Optional[float] = None
+    max_thermal_contrast: Optional[float] = None
+    mean_thermal_contrast: Optional[float] = None
+    time_to_peak_s: Optional[float] = None
+    temporal_persistence: Optional[float] = None
+    longest_run_frames: Optional[int] = None
+    evidence_notes: str = ""
     depth_mm: Optional[float] = None
     depth_uncertainty_mm: Optional[float] = None
-    depth_method: str = "Not Estimated"
-    depth_status: str = "Unvalidated / Experimental"
+    depth_method: str = "Depth estimation unavailable: calibration data required."
+    depth_status: str = "Depth estimation unavailable: calibration data required."
     snr_db: Optional[float] = None
 
 
@@ -103,9 +111,9 @@ class DefectGeometryMeasurer:
             circularity = min(1.0, circularity)
             rel_area_pct = float((area_px / total_image_px) * 100.0)
 
-            # Local SNR relative to sound region
-            snr_db = None
-            if anomaly_map is not None and sound_vals is not None:
+            # Local SNR relative to sound region (prefer verified local ring SNR when available)
+            snr_db = inst.get("ring_snr_db")
+            if snr_db is None and anomaly_map is not None and sound_vals is not None:
                 mu_d = float(np.mean(anomaly_map[mask]))
                 mu_s = float(np.mean(sound_vals))
                 sd_s = float(np.std(sound_vals))
@@ -128,7 +136,16 @@ class DefectGeometryMeasurer:
                 circularity=circularity,
                 relative_area_pct=rel_area_pct,
                 is_spatially_calibrated=valid_calib,
-                snr_db=snr_db,
+                detection_status=str(inst.get("detection_status", "Potential Anomaly")),
+                confidence_score=float(inst.get("confidence_score", 0.0)),
+                max_temperature=float(inst["max_temp"]) if inst.get("max_temp") is not None else None,
+                max_thermal_contrast=float(inst["max_contrast"]) if inst.get("max_contrast") is not None else None,
+                mean_thermal_contrast=float(inst["mean_contrast"]) if inst.get("mean_contrast") is not None else None,
+                time_to_peak_s=float(inst["time_to_peak_s"]) if inst.get("time_to_peak_s") is not None else None,
+                temporal_persistence=float(inst["temporal_persistence"]) if inst.get("temporal_persistence") is not None else None,
+                longest_run_frames=int(inst["longest_run_frames"]) if inst.get("longest_run_frames") is not None else None,
+                evidence_notes=str(inst.get("evidence_notes", "")),
+                snr_db=float(snr_db) if snr_db is not None else None,
             )
 
             if valid_calib:

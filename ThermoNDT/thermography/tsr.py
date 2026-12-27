@@ -79,15 +79,18 @@ class TSRProcessor:
             V_d2[:, k] = k * (k - 1) * (ln_t ** (k - 2))
         d2 = (V_d2 @ coeffs_flat).reshape(n_cool, h, w).astype(np.float32)
 
-        # Trim boundary frame ringing (1st and last frame) when locating peak 2nd derivative
-        trim = 1 if n_cool > 8 else 0
+        # Trim boundary frame ringing (1st and last frames) when locating peak 2nd derivative
+        trim = max(1, min(3, n_cool // 12)) if n_cool > 10 else (1 if n_cool > 8 else 0)
         d2_valid = d2[trim:n_cool - trim]
         t_valid = t_cooling[trim:n_cool - trim]
 
-        # Defects exhibit strong deviation from 0 in 2nd derivative (positive/negative peak)
-        abs_d2 = np.abs(d2_valid)
-        peak_idx = np.argmax(abs_d2, axis=0)
-        peak_second_deriv_map = np.max(abs_d2, axis=0).astype(np.float32)
+        # Sound-referenced deviation: compare each pixel's 2nd derivative against the spatial
+        # median sound-material curve. (Raw |d2| inverts deeper defects because sound cooling
+        # itself has non-zero curvature after offset shifting.)
+        sound_d2 = np.median(d2_valid, axis=(1, 2), keepdims=True)
+        d2_dev = np.abs(d2_valid - sound_d2)
+        peak_idx = np.argmax(d2_dev, axis=0)
+        peak_second_deriv_map = np.max(d2_dev, axis=0).astype(np.float32)
         peak_time_map = t_valid[peak_idx].astype(np.float32)
 
         return TSRResult(

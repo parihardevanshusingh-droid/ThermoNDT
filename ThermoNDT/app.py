@@ -42,11 +42,13 @@ from thermography.ppt import PPTProcessor
 from thermography.pct import PCTProcessor
 from thermography.plsr import PLSRProcessor
 from thermography.thermal_features import ThermalFeatureExtractor
+from thermography.pixel_analysis import PixelThermalAnalyzer
 
 from computer_vision.segmentation import DefectSegmenter
 from computer_vision.contour_detection import ContourDetector
 from computer_vision.defect_localisation import DefectLocalizer
 from computer_vision.measurement import DefectGeometryMeasurer
+from computer_vision.defect_pipeline import PixelLevelDefectDetector, DetectionPipelineConfig
 
 from machine_learning.anomaly_detection import UnsupervisedAnomalyDetector
 from machine_learning.classification import DefectClassifier
@@ -54,9 +56,16 @@ from machine_learning.feature_extraction import DefectFeatureBuilder
 from deep_learning.unet import ConvAutoencoder
 
 from physics_informed.pinn_model import ThermalPINN
-from physics_informed.depth_estimation import PhysicsDepthEstimator
+from physics_informed.depth_estimation import PhysicsDepthEstimator, DEPTH_UNAVAILABLE_MSG
 from analytics import compute_sequence_statistics
-from reporting import measurements_to_dataframe, export_csv_bytes, export_excel_bytes, export_pdf_bytes
+from reporting import (
+    measurements_to_dataframe,
+    rejected_candidates_to_dataframe,
+    export_csv_bytes,
+    export_excel_bytes,
+    export_pdf_bytes,
+    save_intermediate_results,
+)
 
 # FLIR-inspired Ironbow custom Plotly colorscale
 FLIR_IRONBOW_SCALE = [
@@ -147,15 +156,17 @@ def run_full_analysis_pipeline(
     alpha_m2_s: float,
     pixel_pitch_mm: float,
     use_cal: bool,
+    use_depth_cal: bool,
     detection_source: str,
     z_thresh: float,
     min_area_px: int,
     poly_order: int,
     use_bg_corr: bool,
     use_savgol: bool,
+    auto_flash: bool = False,
 ):
     t0 = time.perf_counter()
-    # 1. Preprocessing (keep raw cube_k untouched)
+    # 1. Preprocessing (keep raw cube_k untouched; repair bad/isolated spikes)
     clean_cube = ThermalDenoiser.handle_missing_and_outliers(cube_k)
     clean_cube = ThermalDenoiser.spatial_median(clean_cube, ksize=3)
     if use_savgol and clean_cube.shape[0] >= 7:
@@ -163,99 +174,130 @@ def run_full_analysis_pipeline(
     else:
         denoised_cube = ThermalDenoiser.spatial_gaussian(clean_cube, ksize=3, sigma=0.7)
 
-    delta_cube, baseline_2d = ThermalNormalizer.subtract_baseline(denoised_cube, flash_frame_idx=flash_idx)
+    # 2. Full Pixel-Level Temporal Thermal Analysis
+    pix_res = PixelThermalAnalyzer.analyze(
+        denoised_cube,
+        time_vec,
+        flash_frame_idx=None if auto_flash else flash_idx,
+        poly_bg_order=2,
+    )
+    eff_flash = pix_res.flash_frame_idx
+    delta_cube = pix_res.delta_t_cube
+    baseline_2d = pix_res.baseline_temp_map
+
     if use_bg_corr:
-        bg_corr_cube = BackgroundCorrector.spatial_illumination_flattening(delta_cube, sigma_ratio=0.18)
+        # Use robust polynomial background removal (no Gaussian border ringing halos)
+        bg_det, _ = BackgroundCorrector.polynomial_surface_detrend_cube(delta_cube, order=2)
+        bg_corr_cube = bg_det
     else:
         bg_corr_cube = delta_cube.copy()
 
-    # 2. Thermography Signal Processing (TSR, PPT, PCT, PLSR, HOS)
-    tsr_res = TSRProcessor.compute(delta_cube, time_vec, flash_frame_idx=flash_idx, poly_order=poly_order)
-    ppt_res = PPTProcessor.compute(bg_corr_cube, fps=fps, flash_frame_idx=flash_idx)
-    pct_res = PCTProcessor.compute(bg_corr_cube, flash_frame_idx=flash_idx, n_components=5)
-    plsr_res = PLSRProcessor.compute(bg_corr_cube, time_vec, flash_frame_idx=flash_idx, n_components=3)
-    hos_maps = ThermalFeatureExtractor.compute_hos_maps(delta_cube, flash_frame_idx=flash_idx)
+    # 3. Thermography Signal Processing (fixed TSR, PPT, PCT + PLSR, HOS)
+    tsr_res = TSRProcessor.compute(delta_cube, time_vec, flash_frame_idx=eff_flash, poly_order=poly_order)
+    ppt_res = PPTProcessor.compute(bg_corr_cube, fps=fps, flash_frame_idx=eff_flash)
+    pct_res = PCTProcessor.compute(bg_corr_cube, flash_frame_idx=eff_flash, n_components=5)
+    plsr_res = PLSRProcessor.compute(bg_corr_cube, time_vec, flash_frame_idx=eff_flash, n_components=3)
+    hos_maps = ThermalFeatureExtractor.compute_hos_maps(delta_cube, flash_frame_idx=eff_flash)
 
-    # Combined multi-modal fusion anomaly map (Normalized TSR 2nd deriv + PPT phase + PLSR)
-    fused_map = (
-        0.45 * normalize_01(tsr_res.peak_second_deriv_map)
-        + 0.35 * normalize_01(ppt_res.max_phase_contrast_map)
-        + 0.20 * normalize_01(plsr_res.defect_contrast_map)
-    ).astype(np.float32)
-
-    source_map_lookup = {
-        "Multi-Modal Fusion (TSR + PPT + PLSR)": fused_map,
-        "TSR 2nd Derivative Peak": tsr_res.peak_second_deriv_map,
-        "PPT Phase Contrast": ppt_res.max_phase_contrast_map,
-        "PCT (EOF-2)": pct_res.best_defect_eof,
+    # Noise-calibrated detection map (no arbitrary [p2, p98] -> [0, 1] noise amplification)
+    custom_map_lookup = {
+        "Verified Spatiotemporal Fusion (Recommended)": None,
+        "TSR 2nd Derivative Deviation": tsr_res.peak_second_deriv_map,
+        "PPT Phase Contrast (SNR-Gated)": ppt_res.max_phase_contrast_map,
+        "PCT (Best Defect EOF)": pct_res.best_defect_eof,
         "PLSR Contrast": plsr_res.defect_contrast_map,
         "Unsupervised Autoencoder (DL)": None,
         "Isolation Forest (ML Anomaly)": None,
     }
 
+    custom_map = None
     if detection_source == "Unsupervised Autoencoder (DL)":
         stack = np.stack([
-            normalize_01(tsr_res.peak_second_deriv_map),
-            normalize_01(ppt_res.max_phase_contrast_map),
-            normalize_01(plsr_res.defect_contrast_map),
+            pix_res.contrast_energy_z_map,
+            tsr_res.peak_second_deriv_map,
+            ppt_res.max_phase_contrast_map,
         ], axis=-1)
-        ae_map, _ = ConvAutoencoder.fit_and_score_anomaly(stack, epochs=25)
-        anomaly_map = ae_map
+        custom_map, _ = ConvAutoencoder.fit_and_score_anomaly(stack, epochs=25)
     elif detection_source == "Isolation Forest (ML Anomaly)":
         feat_mat = ThermalFeatureExtractor.extract_pixel_feature_matrix(
-            delta_cube, tsr_res.coefficients, ppt_res.max_phase_contrast_map, pct_res.best_defect_eof, flash_frame_idx=flash_idx
+            delta_cube, tsr_res.coefficients, ppt_res.max_phase_contrast_map, pct_res.best_defect_eof, flash_frame_idx=eff_flash
         )
-        _, iso_map = UnsupervisedAnomalyDetector.detect_isolation_forest(feat_mat, delta_cube.shape[1:])
-        anomaly_map = iso_map
+        _, custom_map = UnsupervisedAnomalyDetector.detect_isolation_forest(feat_mat, delta_cube.shape[1:])
     else:
-        anomaly_map = source_map_lookup[detection_source]
+        custom_map = custom_map_lookup.get(detection_source)
 
-    # 3. Defect Segmentation & Localization
-    binary_mask = DefectSegmenter.segment_statistical_mad(anomaly_map, z_threshold=z_thresh, min_area_px=min_area_px)
-    labeled_mask, instances = ContourDetector.extract_instances(binary_mask, min_area_px=min_area_px)
+    # 4. Multi-Stage False-Positive-Resistant Defect Detection
+    det_cfg = DetectionPipelineConfig(
+        z_threshold=float(z_thresh),
+        min_area_px=int(min_area_px),
+    )
+    det_res = PixelLevelDefectDetector.detect(
+        pixel_analysis=pix_res,
+        tsr_result=tsr_res,
+        ppt_result=ppt_res,
+        pct_result=pct_res,
+        config=det_cfg,
+        custom_anomaly_map=custom_map,
+    )
 
-    # 4. Geometric Sizing (strictly gate mm output on calibration checkbox)
+    instances = det_res.instances
+    binary_mask = det_res.binary_mask
+    labeled_mask = det_res.labeled_mask
+    anomaly_map = det_res.anomaly_probability_map
+    fused_map = det_res.anomaly_score_map
+
+    # 5. Geometric Sizing (strictly gate mm output on actual spatial calibration)
     effective_pitch = pixel_pitch_mm if use_cal else None
     measurements = DefectGeometryMeasurer.measure_all(
         instances,
         image_shape=delta_cube.shape[1:],
         pixel_pitch_mm=effective_pitch,
-        anomaly_map=anomaly_map
+        anomaly_map=fused_map,
     )
 
-    # 5. Defect Classification (untrained -> strictly Unknown Thermal Anomaly)
+    # 6. Defect Classification (untrained -> strictly Unknown Thermal Anomaly)
     clf = DefectClassifier()
     if instances:
         inst_feats = DefectFeatureBuilder.extract_for_instances(
-            instances, delta_cube, time_vec, tsr_res.peak_second_deriv_map, tsr_res.peak_time_map, ppt_res.max_phase_contrast_map, flash_idx
+            instances, delta_cube, time_vec, tsr_res.peak_second_deriv_map, tsr_res.peak_time_map, ppt_res.max_phase_contrast_map, eff_flash
         )
         cls_preds = clf.predict(inst_feats)
         for m, cp in zip(measurements, cls_preds):
             m.category = cp["predicted_class"]
 
-    # 6. Physics-Based Depth Estimation (+ PINN if already computed)
-    obs_time = float(max(time_vec[-1] - time_vec[min(flash_idx, len(time_vec) - 1)], 0.1))
+    # 7. Separate Depth Estimation Module (strictly gated on calibration/material properties)
+    obs_time = float(max(time_vec[-1] - time_vec[min(eff_flash, len(time_vec) - 1)], 0.1))
     pinn_diff_map = st.session_state.pinn_results.effective_diffusivity_map if st.session_state.pinn_results else None
     depth_estimates = PhysicsDepthEstimator.estimate_for_defects(
         instances=instances,
         measurements=measurements,
         tsr_peak_time_map=tsr_res.peak_time_map,
         ppt_dom_freq_map=ppt_res.dominant_freq_map,
-        alpha_m2_s=alpha_m2_s,
+        alpha_m2_s=alpha_m2_s if use_depth_cal else None,
         observation_time_s=obs_time,
         pinn_diffusivity_map=pinn_diff_map,
+        ppt_phase_map=ppt_res.max_phase_contrast_map,
+        ppt_phase_slope_map=ppt_res.phase_slope_map,
+        decay_ratio_map=pix_res.decay_ratio_map,
+        is_calibrated=bool(use_depth_cal),
     )
 
-    # 7. Annotated Overlay Image
-    diag_idx = min(flash_idx + max(2, (delta_cube.shape[0] - flash_idx) // 5), cube_k.shape[0] - 1)
-    overlay_rgb = DefectLocalizer.render_annotated_overlay(
-        base_frame=cube_k[diag_idx],
+    # 8. All 6 Required Visual Outputs (1:1 exact original pixel coordinates)
+    diag_idx = min(eff_flash + max(2, (delta_cube.shape[0] - eff_flash) // 5), cube_k.shape[0] - 1)
+    diagnostic_images = DefectLocalizer.render_diagnostic_suite(
+        original_frame=cube_k[diag_idx],
+        max_contrast_map=pix_res.max_local_contrast_map,
+        anomaly_prob_map=det_res.anomaly_probability_map,
+        labeled_mask=labeled_mask,
         instances=instances,
         measurements=measurements,
     )
+    overlay_rgb = diagnostic_images["numbered_boxes"]
 
     elapsed_s = time.perf_counter() - t0
     return {
+        "pixel_analysis": pix_res,
+        "detection_result": det_res,
         "denoised_cube": denoised_cube,
         "delta_cube": delta_cube,
         "bg_corr_cube": bg_corr_cube,
@@ -272,9 +314,11 @@ def run_full_analysis_pipeline(
         "instances": instances,
         "measurements": measurements,
         "depth_estimates": depth_estimates,
+        "diagnostic_images": diagnostic_images,
         "overlay_rgb": overlay_rgb,
         "elapsed_s": elapsed_s,
         "diag_idx": diag_idx,
+        "effective_flash_idx": eff_flash,
     }
 
 
@@ -458,18 +502,47 @@ else:
 # Orientation & Display Calibration Sidebar
 st.sidebar.markdown("---")
 st.sidebar.markdown("### 📐 Calibration & Material")
+_seq_cur = st.session_state.thermal_sequence
+_emb = _seq_cur.metadata.get("embedded", {}) if _seq_cur is not None else {}
+_has_emb_pitch = "pixel_pitch_mm" in _emb
+_has_emb_mat = "specimen_material" in _emb and _emb["specimen_material"] in STANDARD_MATERIALS
+
 mat_choice = st.sidebar.selectbox("Material", list(STANDARD_MATERIALS.keys()), index=0)
 sel_mat = STANDARD_MATERIALS[mat_choice]
+use_depth_calib = st.sidebar.checkbox(
+    "Material / Depth Calibration Available",
+    value=bool(_has_emb_mat),
+    help="When unchecked, depth estimation reports: 'Depth estimation unavailable: calibration data required.'"
+)
 alpha_custom = st.sidebar.number_input(
     "Thermal Diffusivity α (m²/s)",
     min_value=1e-8,
     max_value=5e-4,
     value=float(sel_mat.diffusivity_alpha),
-    format="%.2e"
+    format="%.2e",
+    disabled=not use_depth_calib,
 )
-use_spatial_calib = st.sidebar.checkbox("Spatial Calibration Known (mm/px)", value=True)
-spatial_pitch = st.sidebar.number_input("Pixel Pitch (mm/pixel)", 0.01, 20.0, 0.5, 0.05, disabled=not use_spatial_calib)
-flash_trigger = st.sidebar.number_input("Flash Trigger Frame", 0, 1000, 5)
+use_spatial_calib = st.sidebar.checkbox(
+    "Spatial Calibration Known (mm/px)",
+    value=bool(_has_emb_pitch),
+    help="Never assumes 1 px = 1 mm. Enable only when actual spatial calibration is known."
+)
+spatial_pitch = st.sidebar.number_input(
+    "Pixel Pitch (mm/pixel)",
+    0.01,
+    20.0,
+    float(_emb.get("pixel_pitch_mm", 0.5)),
+    0.05,
+    disabled=not use_spatial_calib,
+)
+auto_flash_mode = st.sidebar.checkbox("Auto-Detect Flash Trigger Frame", value=True)
+flash_trigger = st.sidebar.number_input(
+    "Flash Trigger Frame (Manual)",
+    0,
+    1000,
+    int(_emb.get("flash_frame_index", 5)),
+    disabled=auto_flash_mode,
+)
 
 with st.sidebar.expander("🔄 Image Orientation (Rotate / Flip)"):
     rot_deg = st.selectbox("Rotate Frame", [0, 90, 180, 270], index=0)
@@ -478,22 +551,22 @@ with st.sidebar.expander("🔄 Image Orientation (Rotate / Flip)"):
 
 with st.sidebar.expander("⚙️ Detection & Processing Settings"):
     det_method = st.selectbox(
-        "Defect Detection Map",
+        "Defect Detection Engine",
         [
-            "Multi-Modal Fusion (TSR + PPT + PLSR)",
-            "TSR 2nd Derivative Peak",
-            "PPT Phase Contrast",
-            "PCT (EOF-2)",
+            "Verified Spatiotemporal Fusion (Recommended)",
+            "TSR 2nd Derivative Deviation",
+            "PPT Phase Contrast (SNR-Gated)",
+            "PCT (Best Defect EOF)",
             "PLSR Contrast",
             "Unsupervised Autoencoder (DL)",
             "Isolation Forest (ML Anomaly)",
         ],
         index=0
     )
-    z_thresh = st.slider("Sensitivity Threshold (MAD σ)", 1.5, 8.0, 3.5, 0.25)
+    z_thresh = st.slider("Sensitivity Threshold (Noise σ)", 2.0, 8.0, 3.5, 0.25)
     min_area_px = st.number_input("Minimum Defect Area (px)", 4, 2000, 15, 5)
     tsr_order = st.slider("TSR Polynomial Order", 3, 7, 5)
-    use_bg_corr = st.checkbox("Compensate Non-Uniform Heating", value=True)
+    use_bg_corr = st.checkbox("Robust Polynomial Background Correction", value=True)
     use_savgol = st.checkbox("Savitzky-Golay Temporal Smoothing", value=True)
 
 # =============================================================
@@ -518,7 +591,7 @@ else:
             if n_frames < 6:
                 st.error("Sequence requires at least 6 temporal frames for pulsed thermography TSR/PPT depth analysis.")
             else:
-                with st.spinner("Running Preprocessing -> TSR / PPT / PCT / PLSR -> Segmentation -> Sizing -> Physics Depth Inversion..."):
+                with st.spinner("Running Pixel-Level Temporal Analysis -> TSR/PPT/PCT -> False-Positive Rejection -> Sizing -> Depth..."):
                     res = run_full_analysis_pipeline(
                         cube_k=oriented_cube,
                         time_vec=seq.time,
@@ -527,21 +600,28 @@ else:
                         alpha_m2_s=alpha_custom,
                         pixel_pitch_mm=spatial_pitch,
                         use_cal=use_spatial_calib,
+                        use_depth_cal=use_depth_calib,
                         detection_source=det_method,
                         z_thresh=z_thresh,
                         min_area_px=int(min_area_px),
                         poly_order=int(tsr_order),
                         use_bg_corr=use_bg_corr,
                         use_savgol=use_savgol,
+                        auto_flash=auto_flash_mode,
                     )
                     st.session_state.analysis_results = res
                     st.session_state.inspections_count += 1
     with act_col2:
         res_cur = st.session_state.analysis_results
         if res_cur:
-            st.success(f"Analysis Complete in {res_cur['elapsed_s']:.2f}s — Detected **{len(res_cur['measurements'])}** defect(s). View results in the **🎯 Defect Size & Depth Results** tab.")
+            ds = res_cur["detection_result"].summary
+            st.success(
+                f"Analysis Complete in {res_cur['elapsed_s']:.2f}s — "
+                f"**{ds['confirmed_count']} Confirmed**, **{ds['potential_count']} Potential**, "
+                f"**{ds['rejected_count']} Rejected** (flash frame #{res_cur['effective_flash_idx']})."
+            )
         else:
-            st.info("Click **Run Automated Defect Detection, Size & Depth Analysis** to locate defects, measure mm dimensions, and estimate depth.")
+            st.info("Click **Run Automated Defect Detection, Size & Depth Analysis** to analyse every pixel across all frames.")
 
     # KPI Row
     n_defects = len(res_cur["measurements"]) if res_cur else 0
@@ -570,6 +650,13 @@ else:
         val_note = seq.metadata.get("value_interpretation", "")
         if "Raw Digital" in val_note:
             st.warning(f"ℹ️ {val_note}. Values are preserved unmodified; apply radiometric calibration constants before reporting absolute °C/K.")
+        cons = seq.metadata.get("consistency", {})
+        bad_cnt = seq.metadata.get("bad_value_count", 0)
+        st.caption(
+            f"MAT Validation -> Raw Shape: `{seq.metadata.get('raw_shape')}` | Standard: `({n_frames}, {cur_h}, {cur_w})` | "
+            f"NaN/Inf Repaired: {bad_cnt} | Bad Pixels: {seq.metadata.get('bad_pixel_count', 0)} | "
+            f"Temporal Uniform: {cons.get('uniform_time_step', True)} | Est. Noise σ: {cons.get('estimated_temporal_noise_sigma', 0.0):.4f}"
+        )
 
         c_ctrl1, c_ctrl2, c_ctrl3, c_ctrl4 = st.columns([2.2, 1.3, 1.2, 1.3])
         with c_ctrl1:
@@ -660,54 +747,74 @@ else:
         if res is None:
             st.warning("Run **🚀 Automated Defect Detection, Size & Depth Analysis** above to see defect boundaries, dimensions, and depth estimates.")
         else:
-            col_img, col_tbl = st.columns([1.05, 1.25])
-            with col_img:
-                st.markdown("#### Detected Defect Boundaries & IDs")
-                fig_ov = px.imshow(res["overlay_rgb"], title=f"Annotated Overlay (Frame #{res['diag_idx']}) — Cyan: Boundary, Yellow: BBox")
-                fig_ov.update_layout(height=420, margin=dict(l=10, r=10, t=40, b=10))
-                st.plotly_chart(fig_ov, use_container_width=True)
+            # All 6 required visual outputs in a clean 3x2 grid
+            d_imgs = res["diagnostic_images"]
+            st.markdown("#### Six-Panel Diagnostic Visualization Suite (Exact 1:1 Image Coordinates)")
+            g1, g2, g3 = st.columns(3)
+            with g1:
+                st.plotly_chart(px.imshow(d_imgs["original_ir"], title=f"1. Original IR Frame (#{res['diag_idx']})").update_layout(height=280, margin=dict(l=5, r=5, t=35, b=5)), use_container_width=True)
+                st.plotly_chart(px.imshow(d_imgs["segmentation_mask"], title="4. Defect Segmentation Mask (ID Colors)").update_layout(height=280, margin=dict(l=5, r=5, t=35, b=5)), use_container_width=True)
+            with g2:
+                st.plotly_chart(px.imshow(d_imgs["max_contrast"], title="2. Maximum Local Thermal Contrast").update_layout(height=280, margin=dict(l=5, r=5, t=35, b=5)), use_container_width=True)
+                st.plotly_chart(px.imshow(d_imgs["annotated_ir"], title="5. Final IR Image with Marked Defects").update_layout(height=280, margin=dict(l=5, r=5, t=35, b=5)), use_container_width=True)
+            with g3:
+                st.plotly_chart(px.imshow(d_imgs["anomaly_map"], title="3. Pixel-Level Anomaly Probability Map").update_layout(height=280, margin=dict(l=5, r=5, t=35, b=5)), use_container_width=True)
+                st.plotly_chart(px.imshow(d_imgs["numbered_boxes"], title="6. Numbered Circles & Measurements").update_layout(height=280, margin=dict(l=5, r=5, t=35, b=5)), use_container_width=True)
 
-            with col_tbl:
-                st.markdown("#### Quantitative Defect Size & Depth Table")
-                df_meas = measurements_to_dataframe(res["measurements"])
-                if df_meas.empty:
-                    st.info("No defects detected at current MAD threshold. Lower the threshold in the sidebar if weak defects are expected.")
+            st.markdown("#### Quantitative Defect Size, Contrast & Depth Table")
+            df_meas = measurements_to_dataframe(res["measurements"])
+            if df_meas.empty:
+                st.info("No regions passed spatiotemporal defect verification criteria (good news for sound panels!).")
+            else:
+                st.dataframe(df_meas, use_container_width=True, height=300)
+                if not use_spatial_calib:
+                    st.caption("⚠️ Physical mm dimensions are marked Uncalibrated because Spatial Calibration is disabled.")
+                if not use_depth_calib:
+                    st.caption(f"ℹ️ {DEPTH_UNAVAILABLE_MSG}")
                 else:
-                    st.dataframe(df_meas, use_container_width=True, height=380)
-                    if not use_spatial_calib:
-                        st.caption("⚠️ Physical mm dimensions are hidden because Spatial Calibration is disabled.")
                     st.caption("ℹ️ Depth estimates use transient heat diffusion physics (TSR/PPT/PINN) and require reference step-wedge validation.")
+
+            rej_df = rejected_candidates_to_dataframe(res["detection_result"].rejected_candidates)
+            if not rej_df.empty:
+                with st.expander(f"🛡️ Rejected False-Positive Candidates ({len(rej_df)})"):
+                    st.dataframe(rej_df, use_container_width=True, hide_index=True)
 
             # Detailed Pixel Cooling Probe below results
             st.markdown("---")
-            st.markdown("#### Cooling Trajectory Verification (Defect vs. Sound Background)")
+            st.markdown("#### Thermal Response Curve Verification (Defect vs. Local Sound-Material Ring)")
             p_col1, p_col2 = st.columns([1, 2.2])
             with p_col1:
                 if res["measurements"]:
                     sel_did = st.selectbox("Inspect Detected Defect ID", [m.defect_id for m in res["measurements"]])
                     m_sel = next(m for m in res["measurements"] if m.defect_id == sel_did)
+                    inst_sel = next(inst for inst in res["instances"] if inst["defect_id"] == sel_did)
                     def_x, def_y = int(round(m_sel.centroid_x_px)), int(round(m_sel.centroid_y_px))
                 else:
+                    inst_sel = None
                     def_x, def_y = cur_w // 2, cur_h // 2
-                # Find a sound background pixel far from defects
-                sound_mask = ~res["binary_mask"]
-                ys_s, xs_s = np.where(sound_mask)
-                bg_y, bg_x = (int(ys_s[len(ys_s) // 4]), int(xs_s[len(xs_s) // 4])) if len(ys_s) > 0 else (0, 0)
                 show_loglog = st.checkbox("Double-Logarithmic Scale ln(ΔT) vs ln(t)", value=False)
 
             with p_col2:
-                t_vec = seq.time[flash_idx_safe:] - seq.time[flash_idx_safe]
-                d_curve = res["delta_cube"][flash_idx_safe:, def_y, def_x]
-                s_curve = res["delta_cube"][flash_idx_safe:, bg_y, bg_x]
+                eff_f = res["effective_flash_idx"]
+                t_vec = seq.time[eff_f:] - seq.time[eff_f]
+                if inst_sel is not None:
+                    d_curve = inst_sel["excess_delta_curve"]
+                    s_curve = inst_sel["sound_ring_curve"]
+                    c_curve = inst_sel["local_contrast_curve"]
+                else:
+                    d_curve = res["delta_cube"][eff_f:, def_y, def_x]
+                    s_curve = np.median(res["delta_cube"][eff_f:], axis=(1, 2))
+                    c_curve = d_curve - s_curve
                 fig_c = go.Figure()
                 if not show_loglog:
-                    fig_c.add_trace(go.Scatter(x=t_vec, y=d_curve, name=f"Defect Centroid ({def_x},{def_y})", line=dict(color="#00DCFF", width=2.5)))
-                    fig_c.add_trace(go.Scatter(x=t_vec, y=s_curve, name=f"Sound Background ({bg_x},{bg_y})", line=dict(color="#FFC300", dash="dash")))
-                    fig_c.update_layout(title="Excess Temperature Decay ΔT(t)", xaxis_title="Time post-flash (s)", yaxis_title="ΔT (K)", height=320)
+                    fig_c.add_trace(go.Scatter(x=t_vec, y=d_curve, name=f"Defect ({def_x},{def_y}) ΔT", line=dict(color="#00DCFF", width=2.5)))
+                    fig_c.add_trace(go.Scatter(x=t_vec, y=s_curve, name="Local Sound Ring ΔT", line=dict(color="#FFC300", dash="dash")))
+                    fig_c.add_trace(go.Scatter(x=t_vec, y=c_curve, name="Local Contrast (Defect - Ring)", line=dict(color="#32FF64", width=1.8)))
+                    fig_c.update_layout(title="Excess Temperature & Local Contrast Evolution", xaxis_title="Time post-flash (s)", yaxis_title="ΔT", height=320)
                 else:
                     valid = t_vec > 0
                     fig_c.add_trace(go.Scatter(x=np.log(t_vec[valid]), y=np.log(np.maximum(d_curve[valid], 1e-4)), name="ln ΔT Defect", line=dict(color="#00DCFF", width=2.5)))
-                    fig_c.add_trace(go.Scatter(x=np.log(t_vec[valid]), y=np.log(np.maximum(s_curve[valid], 1e-4)), name="ln ΔT Sound (-0.5 slope ref)", line=dict(color="#FFC300", dash="dash")))
+                    fig_c.add_trace(go.Scatter(x=np.log(t_vec[valid]), y=np.log(np.maximum(s_curve[valid], 1e-4)), name="ln ΔT Sound Ring", line=dict(color="#FFC300", dash="dash")))
                     fig_c.update_layout(title="Double-Log Cooling Curve", xaxis_title="ln(t)", yaxis_title="ln(ΔT)", height=320)
                 st.plotly_chart(fig_c, use_container_width=True)
 
@@ -791,15 +898,17 @@ else:
                     st.session_state.pinn_results = pinn_res
                     # Refresh depth estimates if analysis already ran
                     if st.session_state.analysis_results is not None:
-                        obs_t = float(max(seq.time[-1] - seq.time[flash_idx_safe], 0.1))
+                        eff_f = st.session_state.analysis_results.get("effective_flash_idx", flash_idx_safe)
+                        obs_t = float(max(seq.time[-1] - seq.time[eff_f], 0.1))
                         st.session_state.analysis_results["depth_estimates"] = PhysicsDepthEstimator.estimate_for_defects(
                             instances=st.session_state.analysis_results["instances"],
                             measurements=st.session_state.analysis_results["measurements"],
                             tsr_peak_time_map=st.session_state.analysis_results["tsr"].peak_time_map,
                             ppt_dom_freq_map=st.session_state.analysis_results["ppt"].dominant_freq_map,
-                            alpha_m2_s=alpha_custom,
+                            alpha_m2_s=alpha_custom if use_depth_calib else None,
                             observation_time_s=obs_t,
                             pinn_diffusivity_map=pinn_res.effective_diffusivity_map,
+                            is_calibrated=bool(use_depth_calib),
                         )
                     st.success("PINN physics inversion complete! Depth estimates in Tab 2 updated with PINN diffusivity.")
 
@@ -850,9 +959,10 @@ else:
                     use_container_width=True
                 )
             with e2:
+                rej_df_exp = rejected_candidates_to_dataframe(res["detection_result"].rejected_candidates)
                 st.download_button(
                     "📊 Download Excel Summary",
-                    data=export_excel_bytes(df_export, meta_summary),
+                    data=export_excel_bytes(df_export, meta_summary, rejected_df=rej_df_exp),
                     file_name="ThermoNDT_Measurements.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     use_container_width=True
@@ -875,3 +985,15 @@ else:
                     mime="image/png",
                     use_container_width=True
                 )
+
+            if st.button("💾 Save Full Intermediate Audit Folder (data/results/)", use_container_width=True):
+                out_dir = os.path.join(APP_DIR, "data", "results", os.path.splitext(st.session_state.current_file_name)[0])
+                saved = save_intermediate_results(
+                    output_dir=out_dir,
+                    measurements=res["measurements"],
+                    metadata_dict=meta_summary,
+                    diagnostic_images=res["diagnostic_images"],
+                    detection_result=res["detection_result"],
+                    pixel_analysis=res["pixel_analysis"],
+                )
+                st.success(f"Saved {len(saved)} intermediate outputs, 6 PNG visualizations, curves, and reports to `{out_dir}`")

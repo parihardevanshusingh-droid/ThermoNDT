@@ -32,9 +32,11 @@ class TestFullThermoNDTPipeline(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        import tempfile
+        cls.tmp_dir = tempfile.mkdtemp(prefix="thermondt_full_")
         cls.files = generate_synthetic_pulsed_thermography_dataset(
-            output_dir=os.path.join(root_dir, "data", "raw"),
-            annotations_dir=os.path.join(root_dir, "data", "annotations"),
+            output_dir=os.path.join(cls.tmp_dir, "raw"),
+            annotations_dir=os.path.join(cls.tmp_dir, "annotations"),
             height=90,
             width=120,
             num_frames=60,
@@ -43,6 +45,11 @@ class TestFullThermoNDTPipeline(unittest.TestCase):
         )
         cls.seq = MatReader(cls.files["mat_file"]).read_sequence()
         cls.alpha = STANDARD_MATERIALS["CFRP"].diffusivity_alpha
+
+    @classmethod
+    def tearDownClass(cls):
+        import shutil
+        shutil.rmtree(cls.tmp_dir, ignore_errors=True)
 
     def test_preprocessing_and_contrast_enhancer(self):
         clean = ThermalDenoiser.handle_missing_and_outliers(self.seq.data)

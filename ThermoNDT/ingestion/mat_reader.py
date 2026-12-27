@@ -164,7 +164,8 @@ class MatDimensionAnalyzer:
         # Priority 2: Temporal continuity analysis if non-constant numerical array is provided
         if sample_array is not None and sample_array.ndim == 3:
             arr_sq = np.squeeze(sample_array)
-            if arr_sq.ndim == 3 and float(np.std(arr_sq)) > 1e-6:
+            finite_vals = arr_sq[np.isfinite(arr_sq)]
+            if arr_sq.ndim == 3 and finite_vals.size > 0 and float(np.std(finite_vals)) > 1e-6:
                 corr_scores = []
                 for ax in range(3):
                     corr_scores.append((cls._axis_temporal_smoothness(arr_sq, ax), ax))
@@ -273,9 +274,13 @@ class MatDimensionAnalyzer:
         for idx in idxs:
             s0 = moved[idx].ravel().astype(np.float64)
             s1 = moved[idx + 1].ravel().astype(np.float64)
-            sd0, sd1 = np.std(s0), np.std(s1)
+            valid = np.isfinite(s0) & np.isfinite(s1)
+            if valid.sum() < 4:
+                continue
+            s0v, s1v = s0[valid], s1[valid]
+            sd0, sd1 = np.std(s0v), np.std(s1v)
             if sd0 > 1e-8 and sd1 > 1e-8:
-                c = float(np.corrcoef(s0, s1)[0, 1])
+                c = float(np.corrcoef(s0v, s1v)[0, 1])
                 if np.isfinite(c):
                     corrs.append(c)
         return float(np.mean(corrs)) if corrs else 0.0
@@ -534,45 +539,145 @@ class MatReader:
             slice_index_4d=slice_index_4d,
         )
 
-        # Validate numerical values (NaN / Inf replacement without altering valid values)
-        if np.isnan(standardized_data).any() or np.isinf(standardized_data).any():
-            valid_mask = np.isfinite(standardized_data)
-            if not valid_mask.any():
+        # Validate numerical values (NaN / Inf tracking & repair without altering valid values)
+        finite_mask = np.isfinite(standardized_data)
+        nan_count = int(np.isnan(standardized_data).sum())
+        posinf_count = int(np.isposinf(standardized_data).sum())
+        neginf_count = int(np.isneginf(standardized_data).sum())
+        bad_value_count = nan_count + posinf_count + neginf_count
+        total_elements = int(standardized_data.size)
+        bad_value_pct = (100.0 * bad_value_count / max(total_elements, 1))
+        bad_pixel_mask = ~np.all(finite_mask, axis=0) if standardized_data.ndim == 3 else np.zeros(standardized_data.shape[1:], dtype=bool)
+
+        if bad_value_count > 0:
+            if not finite_mask.any():
                 raise ValueError("Thermal matrix contains only NaN or Inf values.")
-            fill_val = float(np.nanmedian(standardized_data))
+            fill_val = float(np.median(standardized_data[finite_mask]))
             standardized_data = np.nan_to_num(standardized_data, nan=fill_val, posinf=fill_val, neginf=fill_val)
 
         n_frames = standardized_data.shape[0]
+
+        # Helper to safely read scalar/string embedded metadata variables without guessing
+        embedded: Dict[str, Any] = {}
+        def _try_read_scalar(candidates: List[str]) -> Optional[float]:
+            for cname in candidates:
+                for vk in self.variables_info.keys():
+                    if vk.lower() == cname.lower():
+                        try:
+                            v = np.asarray(self._load_variable(vk)).squeeze()
+                            if v.size == 1 and np.isfinite(float(v)):
+                                return float(v)
+                        except Exception:
+                            pass
+            return None
+
+        def _try_read_string(candidates: List[str]) -> Optional[str]:
+            for cname in candidates:
+                for vk in self.variables_info.keys():
+                    if vk.lower() == cname.lower():
+                        try:
+                            v = self._load_variable(vk)
+                            if isinstance(v, np.ndarray) and v.dtype.kind in ("U", "S", "O"):
+                                s = "".join(str(x) for x in v.ravel()).strip()
+                                if s:
+                                    return s
+                        except Exception:
+                            pass
+            return None
+
+        emb_fps = _try_read_scalar(["frame_rate", "fps", "sampling_rate", "freq_hz"])
+        emb_flash = _try_read_scalar(["flash_frame_index", "flash_frame", "trigger_frame"])
+        emb_pitch = _try_read_scalar(["pixel_pitch_mm", "spatial_pitch_mm", "mm_per_pixel"])
+        emb_mat = _try_read_string(["specimen_material", "material", "material_name"])
+        emb_synth = _try_read_scalar(["is_synthetic"])
+        if emb_fps is not None and emb_fps > 0:
+            embedded["fps"] = emb_fps
+        if emb_flash is not None and 0 <= int(round(emb_flash)) < n_frames:
+            embedded["flash_frame_index"] = int(round(emb_flash))
+        if emb_pitch is not None and emb_pitch > 0:
+            embedded["pixel_pitch_mm"] = emb_pitch
+        if emb_mat is not None:
+            embedded["specimen_material"] = emb_mat
+        if emb_synth is not None:
+            embedded["is_synthetic"] = bool(int(round(emb_synth)))
+
+        # Use embedded pixel pitch only if caller didn't override
+        effective_pitch = spatial_pitch_mm if spatial_pitch_mm is not None else embedded.get("pixel_pitch_mm")
 
         # Load or construct time vector
         if time_variable is None:
             time_variable = self.autodetect_time_vector()
 
+        time_source = "default_fps"
+        effective_default_fps = embedded.get("fps", default_fps)
         if time_variable and time_variable in self.variables_info:
             time_arr = np.asarray(self._load_variable(time_variable), dtype=np.float32).squeeze()
-            if time_arr.ndim == 1 and len(time_arr) == n_frames:
+            if time_arr.ndim == 1 and len(time_arr) == n_frames and np.all(np.isfinite(time_arr)):
                 time_vec = time_arr
+                time_source = f"variable:{time_variable}"
                 if len(time_vec) > 1:
                     dt = np.diff(time_vec)
-                    mean_dt = float(np.mean(dt[dt > 0])) if (dt > 0).any() else (1.0 / default_fps)
-                    fps = 1.0 / mean_dt if mean_dt > 0 else default_fps
+                    pos_dt = dt[dt > 0]
+                    mean_dt = float(np.median(pos_dt)) if pos_dt.size > 0 else (1.0 / effective_default_fps)
+                    fps = 1.0 / mean_dt if mean_dt > 0 else effective_default_fps
                 else:
-                    fps = default_fps
+                    fps = effective_default_fps
             else:
-                time_vec = np.linspace(0.0, (n_frames - 1) / default_fps, n_frames, dtype=np.float32)
-                fps = default_fps
+                time_vec = np.linspace(0.0, (n_frames - 1) / effective_default_fps, n_frames, dtype=np.float32)
+                fps = effective_default_fps
         else:
-            time_vec = np.linspace(0.0, (n_frames - 1) / default_fps, n_frames, dtype=np.float32)
-            fps = default_fps
+            if "fps" in embedded:
+                time_source = "embedded_fps"
+            time_vec = np.linspace(0.0, (n_frames - 1) / effective_default_fps, n_frames, dtype=np.float32)
+            fps = effective_default_fps
+
+        # Spatial & temporal consistency diagnostics
+        monotonic_time = bool(len(time_vec) <= 1 or np.all(np.diff(time_vec) > 0))
+        if len(time_vec) > 2:
+            dt_all = np.diff(time_vec.astype(np.float64))
+            med_dt = float(np.median(np.abs(dt_all)))
+            dt_std_ratio = float(np.std(dt_all) / max(med_dt, 1e-12))
+            uniform_time = bool(monotonic_time and dt_std_ratio < 0.05)
+        else:
+            dt_std_ratio = 0.0
+            uniform_time = True
+
+        frame_stds = np.std(standardized_data.reshape(n_frames, -1), axis=1, dtype=np.float64)
+        constant_frame_indices = [int(i) for i in np.where(frame_stds < 1e-8)[0]]
+        if n_frames >= 3:
+            # High-pass temporal noise estimate (MAD of 2nd temporal diff / sqrt(6))
+            d2t = np.diff(standardized_data, n=2, axis=0)
+            est_noise_sigma = float(1.4826 * np.median(np.abs(d2t)) / np.sqrt(6.0))
+        else:
+            est_noise_sigma = 0.0
+        temporal_dynamic_range = float(np.percentile(standardized_data, 99.5) - np.percentile(standardized_data, 0.5))
+
+        consistency = {
+            "time_source": time_source,
+            "monotonic_time": monotonic_time,
+            "uniform_time_step": uniform_time,
+            "time_step_std_ratio": round(dt_std_ratio, 6),
+            "constant_frame_count": len(constant_frame_indices),
+            "constant_frame_indices": constant_frame_indices[:20],
+            "estimated_temporal_noise_sigma": est_noise_sigma,
+            "dynamic_range_p005_p995": temporal_dynamic_range,
+            "is_spatially_consistent": bool(standardized_data.ndim == 3 and standardized_data.shape[1] >= 4 and standardized_data.shape[2] >= 4),
+            "is_temporally_consistent": bool(monotonic_time and uniform_time and len(constant_frame_indices) == 0),
+        }
 
         # Detect likely temperature unit / raw count status
         mean_val = float(np.mean(standardized_data, dtype=np.float64))
-        if 200.0 <= mean_val <= 600.0:
-            unit_note = "Calibrated Kelvin (assumed from range 200-600)"
-        elif -50.0 <= mean_val < 200.0:
-            unit_note = "Calibrated Celsius or ΔT (assumed from range < 200)"
+        min_val = float(np.min(standardized_data))
+        max_val = float(np.max(standardized_data))
+        if 200.0 <= mean_val <= 600.0 and min_val > 100.0 and max_val < 1500.0:
+            unit_note = "Calibrated Kelvin (inferred from range 200-600)"
+            calibration_status = "assumed_kelvin"
+        elif -50.0 <= mean_val < 200.0 and min_val > -100.0 and max_val < 500.0:
+            unit_note = "Calibrated Celsius or ΔT (inferred from range < 200)"
+            calibration_status = "assumed_celsius_or_delta"
         else:
             unit_note = "Raw Digital Sensor Counts (Requires radiometric calibration)"
+            calibration_status = "raw_sensor_counts"
 
         metadata = {
             "source_file": os.path.basename(self.file_path),
@@ -586,9 +691,17 @@ class MatReader:
             },
             "raw_dtype": self.variables_info[variable_name]["dtype"],
             "value_interpretation": unit_note,
-            "min_value": float(np.min(standardized_data)),
-            "max_value": float(np.max(standardized_data)),
+            "calibration_status": calibration_status,
+            "min_value": min_val,
+            "max_value": max_val,
             "mean_value": mean_val,
+            "nan_count": nan_count,
+            "inf_count": posinf_count + neginf_count,
+            "bad_value_count": bad_value_count,
+            "bad_value_pct": round(bad_value_pct, 4),
+            "bad_pixel_count": int(bad_pixel_mask.sum()),
+            "consistency": consistency,
+            "embedded": embedded,
         }
 
         return ThermalSequence(
@@ -597,7 +710,7 @@ class MatReader:
             fps=fps,
             variable_name=variable_name,
             file_path=self.file_path,
-            spatial_pitch_mm=spatial_pitch_mm,
+            spatial_pitch_mm=effective_pitch,
             metadata=metadata
         )
 
